@@ -8,5 +8,7 @@ public final class BookStore {
         public String format = "";
         public long size;
         public String path = "";      // real file path when derivable, else ""
+        public long addedAt;          // first scanned into this library
+        public long updatedAt;        // last read (最近閱讀 sort)
     }
 }

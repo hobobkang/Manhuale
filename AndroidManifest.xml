@@ -1,12 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.kang.manhuale"
-    android:versionCode="4"
+    android:versionCode="8"
     android:versionName="1.0">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+    <!-- Android 12 and below only. On Android 13+ this is filtered
+         out and App info shows no runtime permission (greyed);
+         folder access then comes from the SAF picker grant. -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <!-- Direct folder browsing on devices without a SAF picker.
+    <!-- Special app access (not listed under App info > Permissions):
+         direct folder browsing on devices without a SAF picker.
          Needed for File access to comic folders on Android 11+. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <application

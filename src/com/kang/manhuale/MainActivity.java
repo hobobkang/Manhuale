@@ -89,6 +89,7 @@ public class MainActivity extends Activity {
     private BookStore.Book reading;
     private List<File> pageFiles = new ArrayList<>();
     private ComicSpread spread;
+    private boolean[] spreadFlags = new boolean[0];
     private int logicalPage;
     private PageView pageView;
     private TextView pageLabel;
@@ -138,6 +139,12 @@ public class MainActivity extends Activity {
             bk.format = p[3]; bk.path = p[4];
             try { bk.size = Long.parseLong(p.length > 5 ? p[5] : "0"); }
             catch (Exception ignored) {}
+            try { bk.addedAt = Long.parseLong(p.length > 6 ? p[6] : "0"); }
+            catch (Exception ignored) {}
+            try { bk.updatedAt = Long.parseLong(p.length > 7 ? p[7] : "0"); }
+            catch (Exception ignored) {}
+            long readAt = prefs.getLong("readAt:" + bk.id, 0);
+            if (readAt > bk.updatedAt) bk.updatedAt = readAt;
             books.add(bk);
         }
         series = ComicSeries.group(books);
@@ -148,7 +155,8 @@ public class MainActivity extends Activity {
             sb.append(bk.id).append('\t').append(clean(bk.title)).append('\t')
               .append(clean(bk.sourceFolder)).append('\t').append(bk.format)
               .append('\t').append(clean(bk.path)).append('\t').append(bk.size)
-              .append('\n');
+              .append('\t').append(bk.addedAt)
+              .append('\t').append(bk.updatedAt).append('\n');
         }
         prefs.edit().putString("library", sb.toString()).apply();
         series = ComicSeries.group(books);
@@ -167,9 +175,13 @@ public class MainActivity extends Activity {
     }
     private void saveProgress() {
         if (reading == null || spread == null) return;
-        int phys = spread.physicalOf(logicalPage);
+        int phys = prefs.getBoolean("split", true)
+                ? spread.physicalOf(logicalPage) : logicalPage;
+        reading.updatedAt = System.currentTimeMillis();
         prefs.edit().putString("prog:" + reading.id,
-                phys + "/" + pageFiles.size()).apply();
+                phys + "/" + pageFiles.size())
+                .putLong("readAt:" + reading.id, reading.updatedAt)
+                .apply();
     }
 
     // ---------- home / series / volumes ----------
@@ -183,6 +195,110 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         return col;
+    }
+
+    private static final String[] SORT_NAMES =
+            {"最近閱讀", "書名", "加入時間", "進度"};
+    private int sortMode() {
+        return Math.max(0, Math.min(3, prefs.getInt("sortMode", 0)));
+    }
+    private boolean coverMode() {
+        return prefs.getBoolean("coverMode", true);
+    }
+    private long addedKey(BookStore.Book bk) {
+        if (bk.addedAt > 0) return bk.addedAt;
+        if (!bk.path.isEmpty()) {
+            long m = new File(bk.path).lastModified();
+            if (m > 0) return m;
+        }
+        return bk.updatedAt;
+    }
+    private double progressPercent(BookStore.Book bk) {
+        int[] pr = progressOf(bk);
+        return pr[1] > 0 ? (pr[0] + 1) / (double) pr[1] : 0;
+    }
+    /** Same series order as HabaoReader: 最近閱讀/書名/加入時間/進度,
+     *  series aggregate = newest / name / newest added / highest
+     *  progress; episodes inside a series stay in episode order. */
+    private void sortSeries() {
+        final int mode = sortMode();
+        series.sort((a, b) -> {
+            int c;
+            switch (mode) {
+                case 1:
+                    c = BookFormats.NATURAL_ORDER.compare(a.name, b.name);
+                    break;
+                case 2: {
+                    long ma = 0, mb = 0;
+                    for (BookStore.Book bk : a.books)
+                        ma = Math.max(ma, addedKey(bk));
+                    for (BookStore.Book bk : b.books)
+                        mb = Math.max(mb, addedKey(bk));
+                    c = Long.compare(mb, ma);
+                    break;
+                }
+                case 3: {
+                    double ma = 0, mb = 0;
+                    for (BookStore.Book bk : a.books)
+                        ma = Math.max(ma, progressPercent(bk));
+                    for (BookStore.Book bk : b.books)
+                        mb = Math.max(mb, progressPercent(bk));
+                    c = Double.compare(mb, ma);
+                    break;
+                }
+                default: {
+                    long ma = 0, mb = 0;
+                    for (BookStore.Book bk : a.books)
+                        ma = Math.max(ma, bk.updatedAt);
+                    for (BookStore.Book bk : b.books)
+                        mb = Math.max(mb, bk.updatedAt);
+                    c = Long.compare(mb, ma);
+                    break;
+                }
+            }
+            if (c != 0) return c;
+            return BookFormats.NATURAL_ORDER.compare(a.name, b.name);
+        });
+    }
+    /** 純文字檢視 / 封面檢視 switch (○/●), shared by both levels. */
+    private void addViewModeRow(LinearLayout col, Runnable refresh) {
+        boolean cover = coverMode();
+        LinearLayout row = new LinearLayout(this);
+        Button textBtn = btn((cover ? "○ " : "● ") + "純文字檢視", v -> {
+            if (!coverMode()) return;
+            prefs.edit().putBoolean("coverMode", false).apply();
+            refresh.run();
+        });
+        Button coverBtn = btn((cover ? "● " : "○ ") + "封面檢視", v -> {
+            if (coverMode()) return;
+            prefs.edit().putBoolean("coverMode", true).apply();
+            refresh.run();
+        });
+        textBtn.setSingleLine(true); coverBtn.setSingleLine(true);
+        row.addView(textBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.addView(coverBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        col.addView(row);
+    }
+    private void addSortRow(LinearLayout col) {
+        Button sortBtn = btn("排序方式：" + SORT_NAMES[sortMode()] + "  ▾",
+                v -> new AlertDialog.Builder(this)
+                        .setTitle("排序方式")
+                        .setSingleChoiceItems(SORT_NAMES, sortMode(),
+                                (d, which) -> {
+                                    d.dismiss();
+                                    if (sortMode() == which) return;
+                                    prefs.edit().putInt("sortMode", which)
+                                            .apply();
+                                    showHome();
+                                })
+                        .setNegativeButton("取消", null).show());
+        sortBtn.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
+        sortBtn.setSingleLine(true);
+        col.addView(sortBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
     private void showHome() {
@@ -235,6 +351,36 @@ public class MainActivity extends Activity {
             TextView t = label(emptyMsg.toString(), 15, false);
             t.setPadding(0, dp(24), 0, 0);
             col.addView(t, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+            addCloseRow(col);
+            return;
+        }
+        sortSeries();
+        addViewModeRow(col, this::showHome);
+        addSortRow(col);
+        if (!coverMode()) {
+            ListView list = new ListView(this);
+            list.setAdapter(new BaseAdapter() {
+                public int getCount() { return series.size(); }
+                public Object getItem(int i) { return series.get(i); }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View cv, ViewGroup parent) {
+                    ComicSeries.Series s = series.get(i);
+                    LinearLayout cell = new LinearLayout(MainActivity.this);
+                    cell.setOrientation(LinearLayout.VERTICAL);
+                    cell.setPadding(dp(6), dp(10), dp(6), dp(10));
+                    cell.addView(label(s.name, 16, true));
+                    cell.addView(label(s.books.size() > 1
+                            ? "共 " + s.books.size() + " 集" : "1 集",
+                            12, false));
+                    cell.setOnClickListener(v -> {
+                        if (s.books.size() == 1) openBook(s.books.get(0), s);
+                        else showVolumes(s);
+                    });
+                    return cell;
+                }
+            });
+            col.addView(list, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
             addCloseRow(col);
             return;
@@ -333,6 +479,45 @@ public class MainActivity extends Activity {
         t.setPadding(dp(8), dp(8), 0, 0);
         row.addView(t);
         col.addView(row);
+        // Same text/cover choice as the shelf; episodes always
+        // stay in episode order (no sort row at this level).
+        addViewModeRow(col, () -> showVolumes(s));
+        if (coverMode()) {
+            GridView grid = new GridView(this);
+            int wDp = (int) (getResources().getDisplayMetrics().widthPixels
+                    / getResources().getDisplayMetrics().density);
+            grid.setNumColumns(Math.max(2, Math.min(5, wDp / 150)));
+            grid.setVerticalSpacing(dp(10));
+            grid.setHorizontalSpacing(dp(10));
+            grid.setAdapter(new BaseAdapter() {
+                public int getCount() { return s.books.size(); }
+                public Object getItem(int i) { return s.books.get(i); }
+                public long getItemId(int i) { return i; }
+                public View getView(int i, View cv, ViewGroup parent) {
+                    BookStore.Book bk = s.books.get(i);
+                    LinearLayout cell = new LinearLayout(MainActivity.this);
+                    cell.setOrientation(LinearLayout.VERTICAL);
+                    ImageView iv = new ImageView(MainActivity.this);
+                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    iv.setBackgroundColor(0xFFEEEEEE);
+                    cell.addView(iv, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(170)));
+                    TextView title = label(bk.title, 14, true);
+                    title.setMaxLines(2);
+                    cell.addView(title);
+                    int[] pr = progressOf(bk);
+                    if (pr[1] > 0)
+                        cell.addView(label("進度 " + (pr[0] + 1) + " / "
+                                + pr[1] + " 頁", 12, false));
+                    loadCover(bk, iv);
+                    cell.setOnClickListener(v -> openBook(bk, s));
+                    return cell;
+                }
+            });
+            col.addView(grid, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+            return;
+        }
         ListView list = new ListView(this);
         list.setAdapter(new BaseAdapter() {
             public int getCount() { return s.books.size(); }
@@ -344,9 +529,9 @@ public class MainActivity extends Activity {
                 cell.setOrientation(LinearLayout.VERTICAL);
                 cell.setPadding(dp(6), dp(10), dp(6), dp(10));
                 cell.addView(label(bk.title, 16, false));
-                int[] p = progressOf(bk);
-                if (p[1] > 0)
-                    cell.addView(label("進度 " + (p[0] + 1) + " / " + p[1]
+                int[] pr = progressOf(bk);
+                if (pr[1] > 0)
+                    cell.addView(label("進度 " + (pr[0] + 1) + " / " + pr[1]
                             + " 頁", 12, false));
                 cell.setOnClickListener(v -> openBook(bk, s));
                 return cell;
@@ -357,22 +542,34 @@ public class MainActivity extends Activity {
     }
 
     private void showSettings() {
+        // Defaults all on (Kang): split, right half first,
+        // Japanese tap; fit defaults to 適應寬度.
         boolean split = prefs.getBoolean("split", true);
         boolean rightFirst = prefs.getBoolean("rightFirst", true);
-        boolean jpTap = prefs.getBoolean("jpTap", false);
+        boolean jpTap = prefs.getBoolean("jpTap", true);
+        int fit = prefs.getInt("comicFit", 0);
         String[] items = {
                 "跨頁拆成單頁：" + (split ? "開" : "關"),
                 "跨頁先看右半：" + (rightFirst ? "是" : "否（先左半）"),
                 "日式翻頁（點左邊下一頁）：" + (jpTap ? "開" : "關"),
+                "漫畫顯示方式：" + (fit == 1 ? "適應高度" : "適應寬度"),
                 "清空書庫紀錄（不刪檔案）"};
         new AlertDialog.Builder(this).setTitle("設定")
                 .setItems(items, (d, w) -> {
-                    if (w == 0) prefs.edit().putBoolean("split", !split).apply();
-                    else if (w == 1)
-                        prefs.edit().putBoolean("rightFirst", !rightFirst).apply();
-                    else if (w == 2)
+                    if (w == 0) {
+                        prefs.edit().putBoolean("split", !split).apply();
+                        applyReaderSetting(split, !split, rightFirst);
+                    } else if (w == 1) {
+                        prefs.edit().putBoolean("rightFirst", !rightFirst)
+                                .apply();
+                        applyReaderSetting(split, split, !rightFirst);
+                    } else if (w == 2) {
                         prefs.edit().putBoolean("jpTap", !jpTap).apply();
-                    else {
+                    } else if (w == 3) {
+                        prefs.edit().putInt("comicFit", fit == 1 ? 0 : 1)
+                                .apply();
+                        if (pageView != null) pageView.resetView();
+                    } else {
                         books.clear(); saveLibrary();
                         prefs.edit().remove("roots").apply();
                         showHome(); toast("書庫已清空，檔案未刪除");
@@ -382,13 +579,43 @@ public class MainActivity extends Activity {
                 }).setNegativeButton("關閉", null).show();
     }
 
+    /** Apply a split / half-order change to the open book at
+     *  once, keeping the same physical page (and half). */
+    private void applyReaderSetting(boolean oldSplit, boolean newSplit,
+                                    boolean newRightFirst) {
+        if (reading == null || spread == null || pageView == null
+                || spreadFlags.length == 0) return;
+        int oldLogical = logicalPage;
+        ComicSpread oldSpread = spread;
+        spread = ComicSpread.build(spreadFlags, newRightFirst);
+        if (oldSplit != newSplit)
+            logicalPage = oldSpread.convertToggle(oldLogical,
+                    oldSplit, newSplit);
+        else if (newSplit)
+            logicalPage = spread.logicalOf(
+                    oldSpread.physicalOf(oldLogical),
+                    oldSpread.halfOf(oldLogical));
+        showPage(logicalPage);
+    }
+
     // ---------- folder picking: built-in browser (no SAF needed) ----------
     // Some e-ink devices have no DocumentsUI, so ACTION_OPEN_DOCUMENT_TREE
     // throws. Browse the filesystem directly and store "file:<path>" roots.
     // Old SAF tree roots still scan, for installs that already added them.
     private void pickFolder() {
         try {
-            if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 32
+            if (hasStorageAccess()) { openBrowser(startDir()); return; }
+            // Kang asked to go straight to the all-files access
+            // page: no SAF picker first, no explanation dialog in
+            // between. MANAGE_EXTERNAL_STORAGE is special app
+            // access, never listed under App info > 權限 (greyed
+            // there on Android 13+), so jump directly to its
+            // settings page; onResume continues after granting.
+            if (Build.VERSION.SDK_INT >= 30) {
+                askAllFilesAccess();
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 23
                     && checkSelfPermission(Manifest.permission
                             .READ_EXTERNAL_STORAGE)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -398,7 +625,6 @@ public class MainActivity extends Activity {
                         REQ_STORAGE);
                 return;
             }
-            if (!hasStorageAccess()) { askAllFilesAccess(); return; }
             openBrowser(startDir());
         } catch (Throwable e) {
             new AlertDialog.Builder(this).setTitle("無法選資料夾")
@@ -408,6 +634,20 @@ public class MainActivity extends Activity {
                                     : e.getMessage())
                             + "\n目前權限：" + permissionState())
                     .setPositiveButton("好", null).show();
+        }
+    }
+    /** System folder picker (SAF): grants one folder, no storage
+     *  permission needed. False when the device has no DocumentsUI. */
+    private boolean trySafPick() {
+        if (Build.VERSION.SDK_INT < 21) return false;
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQ_FOLDER);
+            return true;
+        } catch (Throwable e) {
+            return false;
         }
     }
     @Override public void onRequestPermissionsResult(int req,
@@ -437,8 +677,17 @@ public class MainActivity extends Activity {
         // straight into the browser instead of making the user
         // guess whether the button works.
         ui.post(() -> {
-            if (hasStorageAccess()) openBrowser(startDir());
-            else toast("權限尚未開啟，點「加入資料夾」可再試一次");
+            if (!hasStorageAccess()) {
+                toast("權限尚未開啟，點「加入資料夾」可再試一次");
+                return;
+            }
+            // A folder was already added but scanned empty for
+            // lack of permission: rescan it right away instead
+            // of making the user pick it again.
+            Set<String> roots = prefs.getStringSet("roots",
+                    Collections.emptySet());
+            if (!roots.isEmpty() && books.isEmpty()) rescan();
+            else openBrowser(startDir());
         });
     }
     private String permissionState() {
@@ -459,36 +708,23 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
     /**
-     * True when direct File listing of shared storage actually works.
-     * On Android 11+ without all-files access the storage root may
-     * still list a few entries while comic subfolders are unreadable,
-     * so a non-empty root listing alone is not proof: require a
-     * readable subfolder or a readable file as well.
+     * True only when direct File access to shared storage is
+     * actually granted. Do NOT infer this from directory listing:
+     * on Android 11+ without all-files access, folders still list
+     * (Comics showed 14 subfolders) while every file inside is
+     * invisible, so a listable subfolder made this return true,
+     * pickFolder opened the browser instead of jumping to the
+     * permission page, and scans kept finding 0 books.
      */
     private boolean hasStorageAccess() {
         try {
-            if (Build.VERSION.SDK_INT >= 30
-                    && Environment.isExternalStorageManager())
-                return true;
-            File ext = Environment.getExternalStorageDirectory();
-            if (ext == null) return false;
-            File[] kids = ext.listFiles();
-            if (kids == null) return false;
-            if (Build.VERSION.SDK_INT < 30) return true;
-            int triedFiles = 0;
-            for (File k : kids) {
-                String name = k.getName();
-                if (name.startsWith(".")) continue;
-                if (k.isDirectory()) {
-                    if (!"Android".equals(name)
-                            && k.listFiles() != null) return true;
-                } else if (triedFiles++ < 5) {
-                    try (InputStream in = new FileInputStream(k)) {
-                        if (in.read() >= 0) return true;
-                    } catch (Throwable ignored) {}
-                }
-            }
-            return false;
+            if (Build.VERSION.SDK_INT >= 30)
+                return Environment.isExternalStorageManager();
+            if (Build.VERSION.SDK_INT >= 23)
+                return checkSelfPermission(Manifest.permission
+                        .READ_EXTERNAL_STORAGE)
+                        == PackageManager.PERMISSION_GRANTED;
+            return true;
         } catch (Throwable e) { return false; }
     }
     private void openAppSettings() {
@@ -501,28 +737,32 @@ public class MainActivity extends Activity {
             toast("這台裝置沒有權限設定頁");
         }
     }
+    /** Jump straight to the all-files access settings page for
+     *  this app (no dialog first). Falls back to the all-apps
+     *  list, then App info, then the SAF picker, so a device
+     *  without that settings page is not a dead end. */
     private void askAllFilesAccess() {
+        pendingPick = true;
+        toast("請開啟「允許管理所有檔案」，再回漫畫樂");
+        try {
+            startActivity(new Intent(Settings
+                    .ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+            return;
+        } catch (Throwable e1) {}
+        try {
+            startActivity(new Intent(Settings
+                    .ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+            return;
+        } catch (Throwable e2) {}
+        pendingPick = false;
+        if (trySafPick()) return;
         new AlertDialog.Builder(this).setTitle("需要檔案存取權限")
-                .setMessage("這台裝置無法用系統選資料夾，漫畫樂改直接讀路徑，"
-                        + "需要開啟「所有檔案存取」權限。\n"
-                        + "目前權限：" + permissionState() + "\n"
-                        + "開啟後回到漫畫樂，會自動繼續選資料夾。")
-                .setPositiveButton("去開啟", (d, w) -> {
-                    pendingPick = true;
-                    try {
-                        Intent i = new Intent(Settings
-                                .ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                                Uri.parse("package:" + getPackageName()));
-                        startActivity(i);
-                    } catch (Throwable e1) {
-                        try {
-                            startActivity(new Intent(Settings
-                                    .ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                        } catch (Throwable e2) {
-                            openAppSettings();
-                        }
-                    }
-                })
+                .setMessage("這台裝置打不開「所有檔案存取」設定頁，"
+                        + "也沒有系統選資料夾功能。\n"
+                        + "目前權限：" + permissionState())
+                .setPositiveButton("去應用程式資訊",
+                        (d, w) -> openAppSettings())
                 .setNegativeButton("取消", null).show();
     }
     private File startDir() {
@@ -632,6 +872,19 @@ public class MainActivity extends Activity {
         return false;
     }
     private void addFileRoot(File dir) {
+        if (!hasStorageAccess()) {
+            // A listable folder is not readable without access;
+            // adding it would only scan 0 books again.
+            new AlertDialog.Builder(this).setTitle("需要檔案存取權限")
+                    .setMessage("還沒開啟「所有檔案存取」，"
+                            + "只看得到資料夾、看不到裡面的漫畫檔案，"
+                            + "所以先不加入。\n目前權限："
+                            + permissionState())
+                    .setPositiveButton("去開啟權限",
+                            (d, w) -> askAllFilesAccess())
+                    .setNegativeButton("取消", null).show();
+            return;
+        }
         if (dir.listFiles() == null) {
             new AlertDialog.Builder(this).setTitle("無法讀取")
                     .setMessage(dir.getAbsolutePath()
@@ -653,8 +906,20 @@ public class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
-        if (req != REQ_FOLDER || res != RESULT_OK || data == null
-                || data.getData() == null) return;
+        if (req != REQ_FOLDER) return;
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            // Picker cancelled or granted nothing: offer the
+            // all-files + built-in browser path instead of a dead end.
+            if (!hasStorageAccess())
+                new AlertDialog.Builder(this).setTitle("沒有選資料夾")
+                        .setMessage("系統選資料夾沒有完成。"
+                                + "也可以開啟「所有檔案存取」後，"
+                                + "用漫畫樂內建瀏覽器選資料夾。")
+                        .setPositiveButton("去開啟權限",
+                                (d, w) -> askAllFilesAccess())
+                        .setNegativeButton("取消", null).show();
+            return;
+        }
         Uri tree = data.getData();
         try {
             getContentResolver().takePersistableUriPermission(tree,
@@ -664,6 +929,8 @@ public class MainActivity extends Activity {
                 prefs.getStringSet("roots", Collections.emptySet()));
         roots.add(tree.toString());
         prefs.edit().putStringSet("roots", roots).apply();
+        browsingDir = null;
+        showHome();
         rescan();
     }
 
@@ -762,6 +1029,33 @@ public class MainActivity extends Activity {
                     showScanEmptyDialog(report, keepOld);
                     return;
                 }
+                // Keep 加入時間/最近閱讀 across rescans: match the
+                // old record by id, then by real path.
+                java.util.Map<String, BookStore.Book> oldById =
+                        new java.util.HashMap<>();
+                java.util.Map<String, BookStore.Book> oldByPath =
+                        new java.util.HashMap<>();
+                for (BookStore.Book ob : books) {
+                    oldById.put(ob.id, ob);
+                    if (!ob.path.isEmpty()) oldByPath.put(ob.path, ob);
+                }
+                long now = System.currentTimeMillis();
+                for (BookStore.Book bk : result) {
+                    BookStore.Book ob = oldById.get(bk.id);
+                    if (ob == null && !bk.path.isEmpty())
+                        ob = oldByPath.get(bk.path);
+                    if (ob != null) {
+                        bk.addedAt = ob.addedAt;
+                        bk.updatedAt = ob.updatedAt;
+                    }
+                    long readAt = prefs.getLong("readAt:" + bk.id, 0);
+                    if (readAt > bk.updatedAt) bk.updatedAt = readAt;
+                    if (bk.addedAt <= 0) {
+                        long m = bk.path.isEmpty() ? 0
+                                : new File(bk.path).lastModified();
+                        bk.addedAt = m > 0 ? m : now;
+                    }
+                }
                 books.clear(); books.addAll(result); saveLibrary();
                 showHome();
                 toast("掃描完成：" + result.size() + " 本"
@@ -794,18 +1088,29 @@ public class MainActivity extends Activity {
         if (report.depthSkipped > 0)
             msg.append("・太深的子資料夾未掃：")
                .append(report.depthSkipped).append(" 個\n");
+        if (!hasStorageAccess())
+            msg.append("・沒有檔案存取權限時，只看得到資料夾、")
+               .append("看不到裡面的漫畫檔案。\n");
         msg.append("\n目前權限：").append(permissionState());
         if (keepOld)
             msg.append("\n\n原書庫先保留，沒有清空。");
         AlertDialog.Builder b = new AlertDialog.Builder(this)
                 .setTitle("掃不到漫畫")
                 .setMessage(msg.toString())
-                .setPositiveButton("重新選資料夾",
-                        (d, w) -> pickFolder())
                 .setNegativeButton("關閉", null);
-        if (!hasStorageAccess())
-            b.setNeutralButton("去開啟權限",
+        if (!hasStorageAccess()) {
+            // Direct jump to the all-files access page; granting
+            // it rescans the already-added folder on return.
+            b.setPositiveButton("去開啟權限",
                     (d, w) -> askAllFilesAccess());
+            b.setNeutralButton("系統選資料夾", (d, w) -> {
+                if (!trySafPick())
+                    toast("這台裝置沒有系統選資料夾功能");
+            });
+        } else {
+            b.setPositiveButton("重新選資料夾",
+                    (d, w) -> pickFolder());
+        }
         b.show();
     }
 
@@ -948,7 +1253,30 @@ public class MainActivity extends Activity {
     }
     private byte[] coverBytes(BookStore.Book bk) throws Exception {
         File f = fileFor(bk, false);
-        if (f == null) return null;
+        if (f == null) {
+            // SAF-granted book with no readable real path: copy the
+            // stream to a cover temp file once, then cache the jpg.
+            // Skip very large files to stay light on old devices.
+            if (bk.size > 100L * 1024 * 1024) return null;
+            File tmp = new File(getCacheDir(), "cover-tmp." + bk.format);
+            try {
+                try (InputStream in = getContentResolver()
+                             .openInputStream(Uri.parse(bk.id));
+                     OutputStream os = new FileOutputStream(tmp)) {
+                    if (in == null) return null;
+                    byte[] buf = new byte[65536]; int n;
+                    while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+                }
+                BookStore.Book copy = new BookStore.Book();
+                copy.id = bk.id; copy.title = bk.title;
+                copy.sourceFolder = bk.sourceFolder;
+                copy.format = bk.format; copy.size = bk.size;
+                copy.path = tmp.getAbsolutePath();
+                return coverBytes(copy);
+            } finally {
+                tmp.delete();
+            }
+        }
         switch (bk.format) {
             case "epub":
                 try (FileInputStream in = new FileInputStream(f)) {
@@ -1065,6 +1393,7 @@ public class MainActivity extends Activity {
                         prefs.getBoolean("rightFirst", true));
                 ui.post(() -> {
                     pageFiles = files; spread = sp;
+                    spreadFlags = spreads;
                     int[] p = progressOf(bk);
                     logicalPage = prefs.getBoolean("split", true)
                             ? sp.logicalOf(Math.min(p[0],
@@ -1254,6 +1583,32 @@ public class MainActivity extends Activity {
             bmp = b; this.half = half; scale = 1f; tx = 0; ty = 0;
             invalidate();
         }
+        void resetView() { scale = 1f; tx = 0; ty = 0; invalidate(); }
+        /** Base scale for the chosen display mode: 適應寬度 fills
+         *  the width (height may overflow, drag to see the rest),
+         *  適應高度 fills the height. Pinch scale multiplies it. */
+        private float fitScale(Rect src) {
+            if (src.width() <= 0 || src.height() <= 0) return 1f;
+            return prefs.getInt("comicFit", 0) == 1
+                    ? (float) getHeight() / src.height()
+                    : (float) getWidth() / src.width();
+        }
+        private void clampPan() {
+            if (bmp == null || bmp.isRecycled()) { tx = 0; ty = 0; return; }
+            Rect src = srcRect();
+            float fit = fitScale(src) * scale;
+            float maxTx = Math.max(0, (src.width() * fit - getWidth()) / 2f);
+            float maxTy = Math.max(0, (src.height() * fit - getHeight()) / 2f);
+            tx = Math.max(-maxTx, Math.min(maxTx, tx));
+            ty = Math.max(-maxTy, Math.min(maxTy, ty));
+        }
+        private boolean overflows() {
+            if (bmp == null || bmp.isRecycled()) return false;
+            Rect src = srcRect();
+            float fit = fitScale(src) * scale;
+            return src.width() * fit > getWidth() + 1
+                    || src.height() * fit > getHeight() + 1;
+        }
         private Rect srcRect() {
             int w = bmp.getWidth(), h = bmp.getHeight();
             if (half == ComicSpread.LEFT) return new Rect(0, 0, w / 2, h);
@@ -1264,8 +1619,8 @@ public class MainActivity extends Activity {
             super.onDraw(canvas);
             if (bmp == null || bmp.isRecycled()) return;
             Rect src = srcRect();
-            float fit = Math.min((float) getWidth() / src.width(),
-                    (float) getHeight() / src.height());
+            clampPan();
+            float fit = fitScale(src);
             float dw = src.width() * fit * scale;
             float dh = src.height() * fit * scale;
             float left = (getWidth() - dw) / 2 + tx;
@@ -1281,19 +1636,31 @@ public class MainActivity extends Activity {
                     downAt = System.currentTimeMillis(); moved = false;
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    if (scale > 1f && e.getPointerCount() == 1) {
+                    if ((scale > 1f || overflows())
+                            && e.getPointerCount() == 1) {
                         tx += e.getX() - lastX; ty += e.getY() - lastY;
                         if (Math.abs(e.getX() - downX) > dp(12)
                                 || Math.abs(e.getY() - downY) > dp(12))
                             moved = true;
+                        clampPan();
                         invalidate();
                     }
                     lastX = e.getX(); lastY = e.getY();
                     return true;
                 case MotionEvent.ACTION_UP:
+                    float tapX = e.getX(), tapY = e.getY();
+                    boolean center = tapX >= getWidth() / 3f
+                            && tapX <= getWidth() * 2f / 3f
+                            && tapY >= getHeight() / 3f
+                            && tapY <= getHeight() * 2f / 3f;
                     if (!moved && System.currentTimeMillis() - downAt < 400
+                            && center) {
+                        // Tap the centre while reading: settings.
+                        showSettings();
+                    } else if (!moved
+                            && System.currentTimeMillis() - downAt < 400
                             && scale == 1f) {
-                        boolean jp = prefs.getBoolean("jpTap", false);
+                        boolean jp = prefs.getBoolean("jpTap", true);
                         float x = e.getX();
                         if (x < getWidth() / 3f) { if (jp) nextPage(); else prevPage(); }
                         else if (x > getWidth() * 2f / 3f) {
